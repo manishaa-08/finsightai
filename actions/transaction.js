@@ -6,6 +6,7 @@ import { revalidatePath } from "next/cache";
 import { GoogleGenerativeAI } from "@google/generative-ai";
 import aj from "@/lib/arcjet";
 import { request } from "@arcjet/next";
+import { GEMINI_MODEL, runGeminiRequest } from "@/lib/gemini";
 
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
 
@@ -230,7 +231,7 @@ export async function getUserTransactions(query = {}) {
 // Scan Receipt
 export async function scanReceipt(file) {
   try {
-    const model = genAI.getGenerativeModel({ model: "gemini-1.5-flash" });
+    const model = genAI.getGenerativeModel({ model: GEMINI_MODEL });
 
     // Convert File to ArrayBuffer
     const arrayBuffer = await file.arrayBuffer();
@@ -257,15 +258,17 @@ export async function scanReceipt(file) {
       If its not a recipt, return an empty object
     `;
 
-    const result = await model.generateContent([
-      {
-        inlineData: {
-          data: base64String,
-          mimeType: file.type,
+    const result = await runGeminiRequest(() =>
+      model.generateContent([
+        {
+          inlineData: {
+            data: base64String,
+            mimeType: file.type,
+          },
         },
-      },
-      prompt,
-    ]);
+        prompt,
+      ])
+    );
 
     const response = await result.response;
     const text = response.text();
@@ -286,6 +289,10 @@ export async function scanReceipt(file) {
     }
   } catch (error) {
     console.error("Error scanning receipt:", error);
+    if (error?.status === 429) {
+      throw new Error(error.message);
+    }
+
     throw new Error("Failed to scan receipt");
   }
 }
