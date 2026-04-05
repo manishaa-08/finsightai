@@ -40,9 +40,13 @@ export function ReceiptScanner({ onScanComplete }) {
         className="hidden"
         accept="image/*"
         capture="environment"
-        onChange={(e) => {
+        onChange={async (e) => {
           const file = e.target.files?.[0];
-          if (file) handleReceiptScan(file);
+          try {
+            if (file) await handleReceiptScan(file);
+          } finally {
+            e.target.value = "";
+          }
         }}
       />
       <Button

@@ -15,6 +15,130 @@ const serializeAmount = (obj) => ({
   amount: obj.amount.toNumber(),
 });
 
+function extractJsonPayload(text) {
+  const raw = String(text || "").trim();
+  if (!raw) return "";
+
+  const fenced = raw.match(/```json\s*([\s\S]*?)```/i) || raw.match(/```\s*([\s\S]*?)```/i);
+  if (fenced) return fenced[1].trim();
+
+  const start = raw.indexOf("{");
+  const end = raw.lastIndexOf("}");
+  if (start >= 0 && end > start) return raw.slice(start, end + 1);
+
+  return raw;
+}
+
+function hasValidReceiptPayload(data) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return false;
+  if (Object.keys(data).length === 0) return false;
+
+  const amount = Number(data.amount);
+  const date = new Date(data.date);
+
+  return Number.isFinite(amount) && !Number.isNaN(date.getTime());
+}
+
+function normalizeReceiptPayload(data) {
+  return {
+    amount: parseFloat(data.amount),
+    date: new Date(data.date),
+    description: data.description,
+    category: data.category,
+    merchantName: data.merchantName,
+  };
+}
+
+function parseReceiptFromText(text) {
+  const cleanedText = extractJsonPayload(text);
+
+  try {
+    const data = JSON.parse(cleanedText);
+    if (!hasValidReceiptPayload(data)) {
+      throw new Error("No receipt detected in the uploaded image");
+    }
+
+    return normalizeReceiptPayload(data);
+  } catch (parseError) {
+    console.error("Error parsing JSON response:", parseError);
+    throw new Error(parseError.message || "Invalid response format from AI provider");
+  }
+}
+
+async function scanWithGroqFallback({ base64String, fileType, prompt }) {
+  if (!process.env.GROQ_API_KEY) {
+    throw new Error("Groq API key is not configured");
+  }
+
+  const configuredModels = String(
+    process.env.GROQ_VISION_MODELS || process.env.GROQ_VISION_MODEL || ""
+  )
+    .split(",")
+    .map((m) => m.trim())
+    .filter(Boolean);
+
+  // Groq deprecated llama-3.2-11b-vision-preview; scout is the documented replacement.
+  const candidateModels = configuredModels.length
+    ? configuredModels
+    : [
+        "meta-llama/llama-4-scout-17b-16e-instruct",
+        "meta-llama/llama-4-maverick-17b-128e-instruct",
+      ];
+
+  const imageDataUrl = `data:${fileType};base64,${base64String}`;
+
+  let lastError = null;
+  for (const model of candidateModels) {
+    const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
+      },
+      body: JSON.stringify({
+        model,
+        temperature: 0.1,
+        max_tokens: 600,
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: prompt,
+              },
+              {
+                type: "image_url",
+                image_url: { url: imageDataUrl },
+              },
+            ],
+          },
+        ],
+      }),
+    });
+
+    if (response.ok) {
+      const data = await response.json();
+      const text = data?.choices?.[0]?.message?.content || "";
+      return parseReceiptFromText(text);
+    }
+
+    const err = await response.json().catch(() => ({}));
+    const providerMessage = err?.error?.message || "Groq receipt scan failed";
+    lastError = new Error(providerMessage);
+
+    const isModelUnavailable = /decommissioned|no longer supported|model.*not found/i.test(
+      providerMessage
+    );
+
+    if (!isModelUnavailable) {
+      throw lastError;
+    }
+  }
+
+  throw lastError || new Error("Groq receipt scan failed");
+}
+
 // Create Transaction
 export async function createTransaction(data) {
   try {
@@ -231,7 +355,12 @@ export async function getUserTransactions(query = {}) {
 // Scan Receipt
 export async function scanReceipt(file) {
   try {
-    const model = genAI.getGenerativeModel({ model: GEMINI_MODEL });
+    const hasGemini = Boolean(process.env.GEMINI_API_KEY);
+    const hasGroq = Boolean(process.env.GROQ_API_KEY);
+
+    if (!hasGemini && !hasGroq) {
+      throw new Error("No AI provider configured. Add GEMINI_API_KEY or GROQ_API_KEY.");
+    }
 
     // Convert File to ArrayBuffer
     const arrayBuffer = await file.arrayBuffer();
@@ -258,42 +387,48 @@ export async function scanReceipt(file) {
       If its not a recipt, return an empty object
     `;
 
-    const result = await runGeminiRequest(() =>
-      model.generateContent([
-        {
-          inlineData: {
-            data: base64String,
-            mimeType: file.type,
-          },
-        },
-        prompt,
-      ])
-    );
+    if (hasGemini) {
+      try {
+        const model = genAI.getGenerativeModel({ model: GEMINI_MODEL });
+        const result = await runGeminiRequest(() =>
+          model.generateContent([
+            {
+              inlineData: {
+                data: base64String,
+                mimeType: file.type,
+              },
+            },
+            prompt,
+          ])
+        );
 
-    const response = await result.response;
-    const text = response.text();
-    const cleanedText = text.replace(/```(?:json)?\n?/g, "").trim();
+        const response = await result.response;
+        const text = response.text();
+        return parseReceiptFromText(text);
+      } catch (geminiError) {
+        const shouldFallbackToGroq = hasGroq && geminiError?.status === 429;
+        if (!shouldFallbackToGroq) {
+          throw geminiError;
+        }
 
-    try {
-      const data = JSON.parse(cleanedText);
-      return {
-        amount: parseFloat(data.amount),
-        date: new Date(data.date),
-        description: data.description,
-        category: data.category,
-        merchantName: data.merchantName,
-      };
-    } catch (parseError) {
-      console.error("Error parsing JSON response:", parseError);
-      throw new Error("Invalid response format from Gemini");
+        console.warn("Gemini receipt scan unavailable, falling back to Groq vision", {
+          status: geminiError?.status,
+        });
+      }
     }
+
+    return await scanWithGroqFallback({
+      base64String,
+      fileType: file.type,
+      prompt,
+    });
   } catch (error) {
     console.error("Error scanning receipt:", error);
     if (error?.status === 429) {
       throw new Error(error.message);
     }
 
-    throw new Error("Failed to scan receipt");
+    throw new Error(error.message || "Failed to scan receipt");
   }
 }
 
